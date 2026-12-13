@@ -61,3 +61,14 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository_owner }}/lab7-notes-app:${{ github.sha }}
             ghcr.io/${{ github.repository_owner }}/lab7-notes-app:latest
+  deploy-production:
+    name: Production Approval
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+
+    steps:
+      - name: Confirm production approval
+        run: echo "Production deployment approved manually"
