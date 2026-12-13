@@ -14,7 +14,7 @@ def test_version():
     client = app_module.app.test_client()
     response = client.get("/version")
     assert response.status_code == 200
-    assert response.json["version"] == "1.0.0"
+    assert response.json["version"] == "9.9.9"
 
 
 def test_add_note(monkeypatch):
