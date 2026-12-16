@@ -55,6 +55,7 @@ jobs:
     steps:
       - name: Start build timer
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -86,13 +87,52 @@ jobs:
           echo "Duration: ${DURATION} seconds" >> "$GITHUB_STEP_SUMMARY"
 
   deploy-production:
-    name: Production Approval
+    name: Deploy to Kubernetes
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, lab]
     environment:
       name: production
 
     steps:
-      - name: Confirm production approval
-        run: echo "Production deployment approved manually"
+      - name: Start deploy timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Configure Kubernetes access
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBE_CONFIG" > "$HOME/.kube/lab7-deployer-config"
+          chmod 600 "$HOME/.kube/lab7-deployer-config"
+          echo "KUBECONFIG=$HOME/.kube/lab7-deployer-config" >> "$GITHUB_ENV"
+
+      - name: Verify Kubernetes access
+        run: |
+          kubectl config current-context
+          kubectl get deployment notes-app -n lab7
+          kubectl auth can-i patch deployments -n lab7
+
+      - name: Deploy new image
+        run: |
+          kubectl set image deployment/notes-app \
+            notes-app=ghcr.io/${{ github.repository_owner }}/lab7-notes-app:${{ github.sha }} \
+            -n lab7
+
+      - name: Check rollout and rollback on failure
+        run: |
+          if ! kubectl rollout status deployment/notes-app -n lab7 --timeout=120s; then
+            echo "Deployment failed. Rolling back..."
+            kubectl rollout undo deployment/notes-app -n lab7
+            kubectl rollout status deployment/notes-app -n lab7 --timeout=120s || true
+            exit 1
+          fi
+          echo "Deployment completed successfully."
+
+      - name: Report deploy duration
+        if: always()
+        run: |
+          END=$(date +%s)
+          DURATION=$((END - JOB_START))
+          echo "### Deploy stage duration" >> "$GITHUB_STEP_SUMMARY"
+          echo "Duration: ${DURATION} seconds" >> "$GITHUB_STEP_SUMMARY"
