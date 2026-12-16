@@ -1,3 +1,4 @@
+
 name: Lab7 CI-CD
 
 on:
@@ -8,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -26,11 +26,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
+          cache: pip
           cache-dependency-path: requirements.txt
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install flake8 pytest
 
       - name: Run Flake8
         run: flake8 app.py tests/test_app.py
@@ -51,6 +54,9 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Start build timer
@@ -91,6 +97,7 @@ jobs:
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, X64, lab]
+
     environment:
       name: production
 
@@ -98,20 +105,82 @@ jobs:
       - name: Start deploy timer
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-      - name: Configure Kubernetes access
+      - name: Configure and validate Kubernetes access
         env:
           KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
         run: |
-          mkdir -p "$HOME/.kube"
-          printf '%s' "$KUBE_CONFIG" > "$HOME/.kube/lab7-deployer-config"
-          chmod 600 "$HOME/.kube/lab7-deployer-config"
-          echo "KUBECONFIG=$HOME/.kube/lab7-deployer-config" >> "$GITHUB_ENV"
+          set -euo pipefail
+
+          CONFIG_PATH="$RUNNER_TEMP/lab7-kubeconfig-$GITHUB_RUN_ID"
+          export CONFIG_PATH
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          raw = os.environ.get("KUBE_CONFIG", "").strip()
+
+          if not raw:
+              raise SystemExit("ERROR: KUBE_CONFIG is empty")
+
+          config = None
+
+          for _ in range(3):
+              try:
+                  config = json.loads(raw)
+              except json.JSONDecodeError:
+                  raise SystemExit("ERROR: KUBE_CONFIG is not valid JSON")
+
+              if isinstance(config, dict):
+                  break
+
+              if isinstance(config, str):
+                  raw = config.strip()
+                  continue
+
+              raise SystemExit("ERROR: KUBE_CONFIG has an invalid structure")
+
+          if not isinstance(config, dict):
+              raise SystemExit("ERROR: KUBE_CONFIG must be a JSON object")
+
+          if config.get("apiVersion") != "v1":
+              raise SystemExit("ERROR: Invalid kubeconfig apiVersion")
+
+          if config.get("kind") != "Config":
+              raise SystemExit("ERROR: Invalid kubeconfig kind")
+
+          for key in ("clusters", "contexts", "users"):
+              if not isinstance(config.get(key), list) or not config[key]:
+                  raise SystemExit(f"ERROR: Missing or invalid {key}")
+
+          cluster = config["clusters"][0].get("cluster", {})
+          user = config["users"][0].get("user", {})
+
+          if not cluster.get("server"):
+              raise SystemExit("ERROR: Kubernetes server is missing")
+
+          if not user.get("token"):
+              raise SystemExit("ERROR: Kubernetes token is missing")
+
+          path = Path(os.environ["CONFIG_PATH"])
+          path.write_text(json.dumps(config))
+          path.chmod(0o600)
+
+          print("Kubeconfig validated successfully.")
+          PY
+
+          echo "KUBECONFIG=$CONFIG_PATH" >> "$GITHUB_ENV"
 
       - name: Verify Kubernetes access
         run: |
+          set -euo pipefail
+
           kubectl config current-context
           kubectl get deployment notes-app -n lab7
           kubectl auth can-i patch deployments -n lab7
+          kubectl auth can-i get replicasets -n lab7
+          kubectl auth can-i get pods -n lab7
 
       - name: Deploy new image
         run: |
@@ -123,10 +192,14 @@ jobs:
         run: |
           if ! kubectl rollout status deployment/notes-app -n lab7 --timeout=120s; then
             echo "Deployment failed. Rolling back..."
+
             kubectl rollout undo deployment/notes-app -n lab7
+
             kubectl rollout status deployment/notes-app -n lab7 --timeout=120s || true
+
             exit 1
           fi
+
           echo "Deployment completed successfully."
 
       - name: Report deploy duration
@@ -136,3 +209,8 @@ jobs:
           DURATION=$((END - JOB_START))
           echo "### Deploy stage duration" >> "$GITHUB_STEP_SUMMARY"
           echo "Duration: ${DURATION} seconds" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary kubeconfig
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/lab7-kubeconfig-$GITHUB_RUN_ID"
