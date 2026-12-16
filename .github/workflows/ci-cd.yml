@@ -105,6 +105,7 @@ jobs:
       - name: Start deploy timer
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
+
       - name: Configure and validate Kubernetes access
         env:
           KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
@@ -115,8 +116,10 @@ jobs:
           export CONFIG_PATH
 
           python3 - <<'PY'
-          import json
           import os
+          import json
+          import base64
+          import subprocess
           from pathlib import Path
 
           raw = os.environ.get("KUBE_CONFIG", "").strip()
@@ -124,53 +127,42 @@ jobs:
           if not raw:
               raise SystemExit("ERROR: KUBE_CONFIG is empty")
 
-          config = None
-
-          for _ in range(3):
-              try:
-                  config = json.loads(raw)
-              except json.JSONDecodeError:
-                  raise SystemExit("ERROR: KUBE_CONFIG is not valid JSON")
-
-              if isinstance(config, dict):
-                  break
-
-              if isinstance(config, str):
-                  raw = config.strip()
-                  continue
-
-              raise SystemExit("ERROR: KUBE_CONFIG has an invalid structure")
+          try:
+              decoded = base64.b64decode(raw, validate=True).decode("utf-8")
+              config = json.loads(decoded)
+          except Exception:
+              raise SystemExit("ERROR: KUBE_CONFIG must be Base64-encoded JSON kubeconfig")
 
           if not isinstance(config, dict):
-              raise SystemExit("ERROR: KUBE_CONFIG must be a JSON object")
+              raise SystemExit("ERROR: kubeconfig must be a JSON object")
 
-          if config.get("apiVersion") != "v1":
-              raise SystemExit("ERROR: Invalid kubeconfig apiVersion")
-
-          if config.get("kind") != "Config":
-              raise SystemExit("ERROR: Invalid kubeconfig kind")
-
-          for key in ("clusters", "contexts", "users"):
-              if not isinstance(config.get(key), list) or not config[key]:
-                  raise SystemExit(f"ERROR: Missing or invalid {key}")
-
-          cluster = config["clusters"][0].get("cluster", {})
-          user = config["users"][0].get("user", {})
-
-          if not cluster.get("server"):
-              raise SystemExit("ERROR: Kubernetes server is missing")
-
-          if not user.get("token"):
-              raise SystemExit("ERROR: Kubernetes token is missing")
+          if config.get("apiVersion") != "v1" or config.get("kind") != "Config":
+              raise SystemExit("ERROR: invalid kubeconfig apiVersion or kind")
 
           path = Path(os.environ["CONFIG_PATH"])
-          path.write_text(json.dumps(config))
+          path.write_text(json.dumps(config, indent=2) + "\n")
           path.chmod(0o600)
 
-          print("Kubeconfig validated successfully.")
+          result = subprocess.run(
+              ["kubectl", "config", "view", "--kubeconfig", str(path)],
+              capture_output=True,
+              text=True
+          )
+
+          if result.returncode != 0:
+              raise SystemExit("ERROR: kubectl rejected the kubeconfig")
+
+          print("Kubeconfig decoded and validated successfully.")
           PY
 
           echo "KUBECONFIG=$CONFIG_PATH" >> "$GITHUB_ENV"
+
+          kubectl config view --kubeconfig="$CONFIG_PATH" >/dev/null
+
+
+          echo "Kubeconfig syntax validated."
+
+
 
       - name: Verify Kubernetes access
         run: |
