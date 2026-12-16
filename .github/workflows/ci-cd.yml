@@ -187,8 +187,12 @@ jobs:
 
             kubectl rollout undo deployment/notes-app -n lab7
 
-            kubectl rollout status deployment/notes-app -n lab7 --timeout=120s || true
+            if ! kubectl rollout status deployment/notes-app -n lab7 --timeout=120s; then
+              echo "ERROR: Rollback failed!"
+              exit 1
+            fi
 
+            echo "Rollback completed successfully."
             exit 1
           fi
 
